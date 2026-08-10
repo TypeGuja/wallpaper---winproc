@@ -8,7 +8,6 @@
 // колбэк, а мышь во всей системе начнёт подлагивать.
 
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::Mutex;
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -16,12 +15,14 @@ use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::character;
+use crate::zones;
+
 static WALLPAPER_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
-/// Последняя точка клика по "пустому" рабочему столу, в координатах
-/// клиентской области нашего окна-обоев. WM_PAINT рисует по ней маркер —
-/// просто чтобы наглядно подтвердить, что клики реально долетают.
-pub static LAST_CLICK: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+/// Индекс зоны под курсором (для подсветки в WM_PAINT), -1 = нет наведения.
+pub static HOVER_ZONE_INDEX: AtomicIsize = AtomicIsize::new(-1);
 
 pub fn set_wallpaper_hwnd(hwnd: HWND) {
     WALLPAPER_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -48,26 +49,55 @@ pub unsafe fn uninstall() {
 }
 
 unsafe extern "system" fn low_level_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && wparam.0 as u32 == WM_LBUTTONDOWN {
-        let data = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        let pt = data.pt;
-
-        // Смотрим, что реально находится под курсором. Если там иконка
-        // рабочего стола или окно другого приложения — это не наш клик,
-        // пропускаем. Если там "пустой" рабочий стол (WorkerW /
-        // SHELLDLL_DefView / Progman) — считаем, что кликнули по обоям.
-        let hit = WindowFromPoint(pt);
-        if is_desktop_window(hit) {
+    if code >= 0 {
+        let msg = wparam.0 as u32;
+        if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_MOUSEMOVE {
+            let data = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            let pt = data.pt;
             let hwnd = wallpaper_hwnd();
+
             if !hwnd.0.is_null() {
-                let mut client_pt = pt;
-                let _ = ScreenToClient(hwnd, &mut client_pt);
+                // Пока персонажа тащат, не требуем, чтобы курсор оставался
+                // строго над "пустым" рабочим столом — иначе перетаскивание
+                // будет обрываться на полпути, стоит на долю секунды
+                // проехать над иконкой или чужим окном.
+                let dragging = character::is_dragging();
+                let hit = WindowFromPoint(pt);
 
-                let mut last = LAST_CLICK.lock().unwrap();
-                *last = Some((client_pt.x, client_pt.y));
-                drop(last);
+                if dragging || is_desktop_window(hit) {
+                    let mut client_pt = pt;
+                    let _ = ScreenToClient(hwnd, &mut client_pt);
+                    let (cx, cy) = (client_pt.x, client_pt.y);
+                    let mut need_redraw = false;
 
-                let _ = InvalidateRect(hwnd, None, false);
+                    match msg {
+                        WM_LBUTTONDOWN => {
+                            if !character::on_mouse_down(cx, cy) {
+                                // Персонажа не задели — обычная логика зон.
+                                if let Some(idx) = zones::hit_test(cx, cy) {
+                                    zones::execute(&zones::zones()[idx].action);
+                                }
+                            }
+                            need_redraw = true;
+                        }
+                        WM_LBUTTONUP => {
+                            need_redraw = character::on_mouse_up(cx, cy);
+                        }
+                        WM_MOUSEMOVE => {
+                            let char_redraw = character::on_mouse_move(cx, cy);
+
+                            let new_zone = zones::hit_test(cx, cy).map(|i| i as isize).unwrap_or(-1);
+                            let old_zone = HOVER_ZONE_INDEX.swap(new_zone, Ordering::SeqCst);
+
+                            need_redraw = char_redraw || old_zone != new_zone;
+                        }
+                        _ => {}
+                    }
+
+                    if need_redraw {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
             }
         }
     }
