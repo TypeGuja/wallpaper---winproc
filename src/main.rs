@@ -6,20 +6,53 @@
 // проверено и работает; для отладки удобнее временно держать консоль.
 // #![windows_subsystem = "windows"]
 
+use std::sync::OnceLock;
+
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod animation;
 mod autostart;
+mod character;
+mod config;
+mod filedialog;
 mod hooks;
+mod tray;
 mod video;
+mod zones;
 
 const WALLPAPER_CLASS: PCWSTR = w!("RustWallpaperClass");
 
+/// Путь к файлу с сохранённой позицией персонажа — доступен и из
+/// main() (загрузка при старте), и из wnd_proc (сохранение на выходе).
+static STATE_PATH: OnceLock<String> = OnceLock::new();
+
+/// Рисует закрашенный эллипс с заданным цветом — маленький helper,
+/// чтобы не дублировать CreateSolidBrush/SelectObject/DeleteObject
+/// на каждую часть тела персонажа.
+unsafe fn draw_filled_ellipse(hdc: HDC, cx: i32, cy: i32, rx: i32, ry: i32, color: COLORREF) {
+    let brush = CreateSolidBrush(color);
+    let old_brush = SelectObject(hdc, brush);
+    let _ = Ellipse(hdc, cx - rx, cy - ry, cx + rx, cy + ry);
+    SelectObject(hdc, old_brush);
+    let _ = DeleteObject(brush);
+}
+
 fn main() -> Result<()> {
     unsafe {
+        // Диалогу выбора файла (IFileOpenDialog) нужен COM в STA-режиме
+        // на потоке, который его показывает — у нас это главный поток.
+        // (Поток декодера видео инициализирует COM отдельно и в другом
+        // режиме — MULTITHREADED — это нормально, у каждого потока своя
+        // COM-апартаментность.)
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        config::init();
+
         // FindWindowW в windows-rs 0.58 возвращает Result<HWND, Error>,
         // а не голый HWND — Err означает "окно не найдено".
         let progman = FindWindowW(w!("Progman"), None).unwrap_or_default();
@@ -95,6 +128,10 @@ fn main() -> Result<()> {
         // Сообщаем модулю video, какое окно перерисовывать при новом кадре.
         video::set_wallpaper_hwnd(hwnd);
 
+        // Нет смысла декодировать видео крупнее экрана — просим MF сразу
+        // уменьшать при декодировании, экономим и память, и CPU.
+        video::set_target_size(screen_w as u32, screen_h as u32);
+
         // Ставим low-level mouse hook для будущей интерактивности —
         // клики по "пустому" рабочему столу будут долетать сюда.
         hooks::set_wallpaper_hwnd(hwnd);
@@ -102,21 +139,36 @@ fn main() -> Result<()> {
             eprintln!("Не удалось поставить mouse hook: {e:?}");
         }
 
-        // MVP: путь к видео берём первым аргументом командной строки.
-        // Позже, когда будет трей-иконка / конфиг, заменим на выбор файла.
-        match std::env::args().nth(1) {
-            Some(path) => {
-                if let Err(e) = autostart::enable_autostart(&path) {
-                    eprintln!("Не удалось прописать автозапуск: {e}");
-                }
-                std::thread::spawn(move || video::run_decode_loop(path));
-            }
-            None => {
-                eprintln!(
-                    "Не указан путь к видео первым аргументом — покажу заливку цветом вместо него."
-                );
+        // Idle-анимация персонажа отключена — фича временно убрана
+        // (вернём её позже, другой реализацией/через TenzaX32).
+        // animation::set_wallpaper_hwnd(hwnd);
+        // std::thread::spawn(animation::run);
+
+        // Если видео ещё не выбрано (первый запуск, пустой конфиг) —
+        // сразу показываем нативный диалог выбора файла.
+        let mut cfg = config::get();
+        if cfg.video_path.is_none() {
+            if let Some(path) = filedialog::pick_video_file() {
+                config::update(|c| c.video_path = Some(path));
+                cfg = config::get();
             }
         }
+
+        if let Some(path) = cfg.video_path.clone() {
+            if cfg.autostart {
+                if let Err(e) = autostart::enable_autostart() {
+                    eprintln!("Не удалось прописать автозапуск: {e}");
+                }
+            }
+            std::thread::spawn(move || video::run_decode_loop(path));
+        } else {
+            eprintln!("Видео не выбрано — покажу заливку цветом вместо него.");
+        }
+
+        // Трей-иконка — единственный видимый интерфейс приложения.
+        // Правый клик по ней открывает меню (сменить видео/автозапуск/выход).
+        tray::set_autostart_checked(cfg.autostart);
+        tray::install(hwnd);
 
         // Обычный message loop.
         let mut msg = MSG::default();
@@ -170,6 +222,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     ..Default::default()
                 };
 
+                // По умолчанию GDI растягивает ближайшим соседом
+                // (BLACKONWHITE) — отсюда "пиксельное месиво" на любом
+                // видео с разрешением меньше экрана, независимо от
+                // битрейта исходника. HALFTONE даёт нормальную
+                // интерполяцию при масштабировании.
+                let _ = SetStretchBltMode(hdc, HALFTONE);
+                // Обязательный ритуал GDI при включении HALFTONE — без
+                // этого вызова возможен сдвиг картинки на пару пикселей.
+                let _ = SetBrushOrgEx(hdc, 0, 0, None);
+
                 StretchDIBits(
                     hdc,
                     0,
@@ -194,22 +256,88 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let _ = DeleteObject(brush);
             }
 
-            // Маркер последнего клика — временная штука для наглядной
-            // проверки, что low-level hook реально долетает до нас.
-            if let Some((cx, cy)) = *hooks::LAST_CLICK.lock().unwrap() {
-                let marker_brush = CreateSolidBrush(COLORREF(0x0000FF00)); // ярко-зелёный
-                let old_brush = SelectObject(hdc, marker_brush);
-                let _ = Ellipse(hdc, cx - 15, cy - 15, cx + 15, cy + 15);
+            // Персонаж временно отключён (уберём/переделаем позже) —
+            // сам код остался нетронутым в character.rs/animation.rs,
+            // просто не рисуется и не тикает.
+
+            // Кликабельные зоны-виджеты поверх видео: обычная рамка,
+            // подсветка — если под курсором (см. hooks::HOVER_ZONE_INDEX).
+            let hovered = hooks::HOVER_ZONE_INDEX.load(std::sync::atomic::Ordering::SeqCst);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COLORREF(0x00FFFFFF));
+            for (i, zone) in zones::zones().iter().enumerate() {
+                let color = if i as isize == hovered {
+                    COLORREF(0x00FFAA44) // подсветка под курсором
+                } else {
+                    COLORREF(0x00885522)
+                };
+                let brush = CreateSolidBrush(color);
+                let old_brush = SelectObject(hdc, brush);
+                let _ = Rectangle(hdc, zone.rect.left, zone.rect.top, zone.rect.right, zone.rect.bottom);
                 SelectObject(hdc, old_brush);
-                let _ = DeleteObject(marker_brush);
+                let _ = DeleteObject(brush);
+
+                let mut text_rect = zone.rect;
+                let mut label_wide: Vec<u16> = zone.label.encode_utf16().collect();
+                DrawTextW(
+                    hdc,
+                    &mut label_wide,
+                    &mut text_rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
             }
 
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_DESTROY => {
+            if let Some(path) = STATE_PATH.get() {
+                character::save_position(path);
+            }
+            tray::remove(hwnd);
             hooks::uninstall();
             PostQuitMessage(0);
+            LRESULT(0)
+        }
+        msg if msg == tray::WM_TRAY_CALLBACK => {
+            // lparam несёт исходное оконное сообщение от иконки трея
+            // (клик, правый клик и т.п.) — нас интересует именно правый.
+            let event = lparam.0 as u32;
+            if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                tray::show_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as u32;
+            match id {
+                tray::CMD_CHANGE_VIDEO => {
+                    if let Some(path) = filedialog::pick_video_file() {
+                        config::update(|c| c.video_path = Some(path.clone()));
+                        video::set_video_path(path.clone());
+                        if config::get().autostart {
+                            let _ = autostart::enable_autostart();
+                        }
+                    }
+                }
+                tray::CMD_TOGGLE_AUTOSTART => {
+                    let mut enabled = false;
+                    config::update(|c| {
+                        c.autostart = !c.autostart;
+                        enabled = c.autostart;
+                    });
+                    tray::set_autostart_checked(enabled);
+                    if enabled {
+                        let _ = autostart::enable_autostart();
+                    } else {
+                        autostart::disable_autostart();
+                    }
+                }
+                tray::CMD_EXIT => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
