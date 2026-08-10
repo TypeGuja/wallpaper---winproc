@@ -14,14 +14,13 @@ use windows::Win32::System::Registry::*;
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const VALUE_NAME: &str = "RustWallpaper";
 
-/// Прописывает текущий exe (+ путь к видео как аргумент) в автозагрузку
-/// текущего пользователя. Идемпотентно — можно звать при каждом запуске.
-pub fn enable_autostart(video_path: &str) -> std::result::Result<(), String> {
+/// Прописывает текущий exe в автозагрузку текущего пользователя (без
+/// аргументов — путь к видео теперь читается из конфига при старте).
+/// Идемпотентно — можно звать при каждом запуске.
+pub fn enable_autostart() -> std::result::Result<(), String> {
     let exe_path =
         std::env::current_exe().map_err(|e| format!("не удалось получить путь к exe: {e}"))?;
-
-    // "<exe>" "<video_path>" — в кавычках на случай пробелов в путях.
-    let command = format!("\"{}\" \"{}\"", exe_path.display(), video_path);
+    let command = format!("\"{}\"", exe_path.display());
 
     unsafe {
         let subkey_wide = to_wide(RUN_KEY_PATH);
@@ -53,6 +52,21 @@ pub fn enable_autostart(video_path: &str) -> std::result::Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Убирает запись из автозагрузки. Не считается ошибкой, если её и
+/// не было (например, автозапуск никогда не включали).
+pub fn disable_autostart() {
+    unsafe {
+        let subkey_wide = to_wide(RUN_KEY_PATH);
+        let mut hkey = HKEY::default();
+        let status = RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey_wide.as_ptr()), &mut hkey);
+        if status == ERROR_SUCCESS {
+            let value_name_wide = to_wide(VALUE_NAME);
+            let _ = RegDeleteValueW(hkey, PCWSTR(value_name_wide.as_ptr()));
+            let _ = RegCloseKey(hkey);
+        }
+    }
 }
 
 /// Готовит null-terminated UTF-16 строку под сырые WinAPI-вызовы.
