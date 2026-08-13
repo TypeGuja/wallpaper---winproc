@@ -138,6 +138,9 @@ unsafe fn decode_once(path: &str) -> Result<()> {
     let actual_type = reader.GetCurrentMediaType(stream_index)?;
     let (width, height) = get_frame_size(&actual_type)?;
 
+    // Точка отсчёта для пейсинга кадров — см. пояснение ниже.
+    let mut frame_deadline = std::time::Instant::now();
+
     loop {
         let mut flags: u32 = 0;
         let mut timestamp: i64 = 0;
@@ -161,6 +164,20 @@ unsafe fn decode_once(path: &str) -> Result<()> {
         }
 
         let Some(sample) = sample else { continue };
+
+        // Реальная длительность этого кадра из самого видео (в 100-нс
+        // единицах), а не фиксированные "примерно 30fps". Это важно:
+        // если декодирование конкретного кадра (например, из-за более
+        // высокого битрейта у короткого ролика) само по себе занимает
+        // заметное время, фиксированная пауза ПОВЕРХ него растягивает
+        // реальный интервал между кадрами — видео идёт медленнее, чем
+        // снято. Здесь же считаем целевой момент показа СЛЕДУЮЩЕГО кадра
+        // от времени показа предыдущего и спим только остаток — если
+        // декодирование и так съело весь бюджет времени, просто не спим
+        // вообще, не накапливая отставание.
+        let duration_100ns = sample.GetSampleDuration().unwrap_or(333_000); // фолбэк ~33мс
+        let frame_duration = Duration::from_nanos(duration_100ns.max(0) as u64 * 100);
+
         copy_sample_to_frame(&sample, width, height)?;
 
         let hwnd = wallpaper_hwnd();
@@ -168,9 +185,16 @@ unsafe fn decode_once(path: &str) -> Result<()> {
             let _ = InvalidateRect(hwnd, None, false);
         }
 
-        // Грубая пауза под ~30 fps. Для точного тайминга можно брать
-        // длительность сэмпла (GetSampleDuration), но для MVP этого хватит.
-        std::thread::sleep(Duration::from_millis(33));
+        frame_deadline += frame_duration;
+        let now = std::time::Instant::now();
+        if frame_deadline > now {
+            std::thread::sleep(frame_deadline - now);
+        } else {
+            // Отстали от графика (медленный декод/система под нагрузкой) —
+            // не пытаемся мгновенно "нагнать", просто едем дальше от
+            // текущего момента, чтобы не закопаться в спираль отставания.
+            frame_deadline = now;
+        }
     }
 }
 
